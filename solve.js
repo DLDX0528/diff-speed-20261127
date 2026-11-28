@@ -1,4 +1,4 @@
-// v3 candidate: same algorithm and same output as the reference (and as v2),
+// v4 candidate: same algorithm and same output as the reference (and as v3),
 // written from scratch. Speed comes from:
 //  1. Lines are spans [start, end) into the original text; no line strings
 //     are built for the search. Only the lines the patch prints are sliced.
@@ -15,6 +15,17 @@
 //     is exactly max < 0. (Which branch won does not matter for V; the
 //     backtrack re-derives the choice with deletion winning ties, as the
 //     reference does.)
+//  6. (v4) Snapshots are kept in a module-level slab indexed by depth:
+//     snapSlab[d] is an Int32Array of length d+1, allocated once and reused
+//     across calls. This only reuses scratch memory: every entry a depth
+//     reads was written by this same call (each depth writes all its
+//     indices before the next depth reads them, and the backtrack only
+//     reads depths below D, which were fully written), so no result is
+//     ever carried from one case to the next. It removes one Int32Array
+//     allocation per depth (~4000 per case).
+//  7. (v4) Each snake runs against one limit, lim = min(n, m+k): the
+//     bounds x < n and y < m become the single test x < lim, and the
+//     other text is indexed as b[x-k] (y is x-k by definition).
 
 export const FORMAT = 'makefun-diff/1';
 export const CONTEXT = 3;
@@ -23,6 +34,22 @@ const DELETE = '-';
 const INSERT = '+';
 // No furthest-x can reach this: x <= n <= text length < 2^31.
 const VOID = 2147483647;
+
+// Snapshot slab (v4): snapSlab[d] is the Int32Array of length d+1 holding
+// depth d's V, allocated on first use and reused across calls. Depths past
+// SLAB_MAX_D allocate fresh per call and are never retained, so a freak
+// huge-D case cannot pin unbounded memory.
+const snapSlab = [];
+const SLAB_MAX_D = 8192;
+
+function slabAt(d) {
+  let s = snapSlab[d];
+  if (s === undefined) {
+    s = new Int32Array(d + 1);
+    snapSlab[d] = s;
+  }
+  return s;
+}
 
 function countLines(text) {
   if (text === '') return 0;
@@ -77,20 +104,20 @@ function editRuns(a, b) {
   if (n === 0) return m === 0 ? [] : [{ kind: INSERT, count: m }];
   if (m === 0) return [{ kind: DELETE, count: n }];
   const maxD = n + m;
-  const snaps = new Array(maxD + 1);
-  // d = 0: the opening snake.
+  // Depths past SLAB_MAX_D allocate fresh per call and live here, so the
+  // backtrack can still read them; they are never retained past the call.
+  const freshSnaps = [];
+  // d = 0: the opening snake (k = 0, y = x, so lim = min(n, m)).
   let x = 0;
-  while (x < n && x < m && a[x] === b[x]) x++;
-  const s0 = new Int32Array(1);
-  s0[0] = x;
-  snaps[0] = s0;
+  const lim0 = n < m ? n : m;
+  while (x < lim0 && a[x] === b[x]) x++;
+  slabAt(0)[0] = x;
   if (x >= n && x >= m) return [];
   let D = -1;
   let kFinal = 0;
   for (let d = 1; d <= maxD; d++) {
-    const snapPrev = snaps[d - 1];
-    const snapCur = new Int32Array(d + 1);
-    snaps[d] = snapCur;
+    const snapPrev = d - 1 <= SLAB_MAX_D ? snapSlab[d - 1] : freshSnaps[d - 1];
+    const snapCur = d <= SLAB_MAX_D ? slabAt(d) : (freshSnaps[d] = new Int32Array(d + 1));
     let done = false;
     // k = -d (j = 0): insertion only, from diagonal k+1 at depth d-1 (index 0).
     {
@@ -101,13 +128,11 @@ function editRuns(a, b) {
         snapCur[0] = VOID;
       } else {
         x = insX;
-        let y = x + d;
-        while (x < n && y < m && a[x] === b[y]) {
-          x++;
-          y++;
-        }
+        // k = -d, so y = x + d; y < m is x < m - d.
+        const lim = n < m - d ? n : m - d;
+        while (x < lim && a[x] === b[x + d]) x++;
         snapCur[0] = x;
-        if (x >= n && y >= m) {
+        if (x >= n && x + d >= m) {
           D = d;
           kFinal = -d;
           done = true;
@@ -127,13 +152,11 @@ function editRuns(a, b) {
           snapCur[j] = VOID;
           continue;
         }
-        let y = x - k;
-        while (x < n && y < m && a[x] === b[y]) {
-          x++;
-          y++;
-        }
+        // y = x - k; y < m is x < m + k.
+        const lim = n < m + k ? n : m + k;
+        while (x < lim && a[x] === b[x - k]) x++;
         snapCur[j] = x;
-        if (x >= n && y >= m) {
+        if (x >= n && x - k >= m) {
           D = d;
           kFinal = k;
           done = true;
@@ -149,13 +172,11 @@ function editRuns(a, b) {
         snapCur[d] = VOID;
       } else {
         x = delX;
-        let y = x - d;
-        while (x < n && y < m && a[x] === b[y]) {
-          x++;
-          y++;
-        }
+        // k = d, so y = x - d; y < m is x < m + d.
+        const lim = n < m + d ? n : m + d;
+        while (x < lim && a[x] === b[x - d]) x++;
         snapCur[d] = x;
-        if (x >= n && y >= m) {
+        if (x >= n && x - d >= m) {
           D = d;
           kFinal = d;
           done = true;
@@ -175,7 +196,7 @@ function editRuns(a, b) {
   x = n;
   let y = m;
   while (d > 0) {
-    const sPrev = snaps[d - 1];
+    const sPrev = d - 1 <= SLAB_MAX_D ? snapSlab[d - 1] : freshSnaps[d - 1];
     const jj = (k + d) >> 1;
     const vDel = sPrev[jj - 1] ?? VOID;
     const delX = vDel < n ? vDel + 1 : -1;
