@@ -1,18 +1,28 @@
-// v2 candidate: optimized Myers, same algorithm and same output as the
-// reference (and as v1), written from scratch. Speed comes from:
+// v3 candidate: same algorithm and same output as the reference (and as v2),
+// written from scratch. Speed comes from:
 //  1. Lines are spans [start, end) into the original text; no line strings
 //     are built for the search. Only the lines the patch prints are sliced.
 //  2. Lines are interned with a Map over sliced strings (V8 hashes in C++),
 //     only for the middle part (after prefix/suffix trim).
-//  3. The search writes each depth's V straight into its snapshot array
-//     (no separate V arrays, no copy), and backtracks from the snapshots.
-//  4. Fast paths: identical texts, and an empty middle on either side.
+//  3. The Myers search stores each depth's V at half density: only diagonals
+//     k with k = d (mod 2) exist, so V[d] has d+1 entries at index
+//     j = (k+d)/2, with predecessors at j-1 (deletion) and j (insertion).
+//     That halves the snapshot memory (and the per-depth allocation).
+//  4. A void diagonal is stored as VOID (2^31-1), a value no real x can
+//     reach, so the void tests are single compares (vDel < n,
+//     vIns - k <= m) instead of two.
+//  5. The forward step takes max(delX, insX) with one compare; both void
+//     is exactly max < 0. (Which branch won does not matter for V; the
+//     backtrack re-derives the choice with deletion winning ties, as the
+//     reference does.)
 
 export const FORMAT = 'makefun-diff/1';
 export const CONTEXT = 3;
 const KEEP = '=';
 const DELETE = '-';
 const INSERT = '+';
+// No furthest-x can reach this: x <= n <= text length < 2^31.
+const VOID = 2147483647;
 
 function countLines(text) {
   if (text === '') return 0;
@@ -59,8 +69,8 @@ function internMiddle(text, spans, lo, hi, table) {
 
 // The runs of the edit script of a into b (Int32Array line ids), in order.
 // Same search as the reference: furthest-x per diagonal, deletion on ties,
-// no edge pruning, snakes followed fully. The snapshots are written directly
-// (snaps[d] holds V after d edits at index k + d).
+// no edge pruning, snakes followed fully. Snapshots are half-density:
+// snaps[d] has d+1 entries, index j = (k+d)/2 for k = -d, -d+2, ..., d.
 function editRuns(a, b) {
   const n = a.length;
   const m = b.length;
@@ -79,45 +89,86 @@ function editRuns(a, b) {
   let kFinal = 0;
   for (let d = 1; d <= maxD; d++) {
     const snapPrev = snaps[d - 1];
-    const snapCur = new Int32Array(2 * d + 1);
+    const snapCur = new Int32Array(d + 1);
     snaps[d] = snapCur;
     let done = false;
-    for (let k = -d; k <= d; k += 2) {
-      // Deletion from diagonal k - 1 (only when k > -d); void past the old end.
-      let delX = -1;
-      if (k > -d) {
-        const vDel = snapPrev[k + d - 2];
-        if (vDel >= 0 && vDel < n) delX = vDel + 1;
+    // k = -d (j = 0): insertion only, from diagonal k+1 at depth d-1 (index 0).
+    {
+      const vIns = snapPrev[0];
+      // k = -d, so y = x - k = x + d; void unless y <= m.
+      const insX = vIns + d <= m ? vIns : -1;
+      if (insX < 0) {
+        snapCur[0] = VOID;
+      } else {
+        x = insX;
+        let y = x + d;
+        while (x < n && y < m && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        snapCur[0] = x;
+        if (x >= n && y >= m) {
+          D = d;
+          kFinal = -d;
+          done = true;
+        }
       }
-      // Insertion from diagonal k + 1 (only when k < d); void past the new end.
-      let insX = -1;
-      if (k < d) {
-        const vIns = snapPrev[k + d];
-        if (vIns >= 0 && vIns - k <= m) insX = vIns;
+    }
+    if (!done) {
+      // Interior diagonals: j = 1 .. d-1, k = 2j - d.
+      // Deletion from snapPrev[j-1], insertion from snapPrev[j].
+      for (let j = 1, k = 2 - d; j < d; j++, k += 2) {
+        const vDel = snapPrev[j - 1];
+        const vIns = snapPrev[j];
+        const delX = vDel < n ? vDel + 1 : -1;
+        const insX = vIns - k <= m ? vIns : -1;
+        x = delX > insX ? delX : insX;
+        if (x < 0) {
+          snapCur[j] = VOID;
+          continue;
+        }
+        let y = x - k;
+        while (x < n && y < m && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        snapCur[j] = x;
+        if (x >= n && y >= m) {
+          D = d;
+          kFinal = k;
+          done = true;
+          break;
+        }
       }
-      if (delX < 0 && insX < 0) {
-        snapCur[k + d] = -1;
-        continue;
-      }
-      x = delX >= insX ? delX : insX;
-      let y = x - k;
-      while (x < n && y < m && a[x] === b[y]) {
-        x++;
-        y++;
-      }
-      snapCur[k + d] = x;
-      if (x >= n && y >= m) {
-        D = d;
-        kFinal = k;
-        done = true;
-        break;
+    }
+    if (!done) {
+      // k = d (j = d): deletion only, from diagonal k-1 at depth d-1 (index d-1).
+      const vDel = snapPrev[d - 1];
+      const delX = vDel < n ? vDel + 1 : -1;
+      if (delX < 0) {
+        snapCur[d] = VOID;
+      } else {
+        x = delX;
+        let y = x - d;
+        while (x < n && y < m && a[x] === b[y]) {
+          x++;
+          y++;
+        }
+        snapCur[d] = x;
+        if (x >= n && y >= m) {
+          D = d;
+          kFinal = d;
+          done = true;
+        }
       }
     }
     if (done) break;
   }
   if (D < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
 
-  // Walk the snapshots back down.
+  // Walk the snapshots back down. At depth d, diagonal k, jj = (k+d)/2 is
+  // the snapshot index; the deletion predecessor is at jj-1, the insertion
+  // predecessor at jj (both in snaps[d-1]).
   const rev = [];
   let d = D;
   let k = kFinal;
@@ -125,10 +176,11 @@ function editRuns(a, b) {
   let y = m;
   while (d > 0) {
     const sPrev = snaps[d - 1];
-    const vDel = sPrev[k + d - 2] ?? -1;
-    const delX = vDel >= 0 && vDel < n ? vDel + 1 : -1;
-    const vIns = sPrev[k + d] ?? -1;
-    const insX = vIns >= 0 && vIns - k <= m ? vIns : -1;
+    const jj = (k + d) >> 1;
+    const vDel = sPrev[jj - 1] ?? VOID;
+    const delX = vDel < n ? vDel + 1 : -1;
+    const vIns = sPrev[jj] ?? VOID;
+    const insX = vIns - k <= m ? vIns : -1;
     let xe;
     let isDel;
     if (delX >= insX) {
@@ -162,14 +214,6 @@ function editRuns(a, b) {
     else runs.push({ kind: r.kind, count: r.count });
   }
   return runs;
-}
-
-// A line as the patch writes it, sliced from its text on demand.
-function written(op, text, start, end) {
-  if (end > start && text.charCodeAt(end - 1) === 10) {
-    return op + text.slice(start, end);
-  }
-  return op + text.slice(start, end) + '\n%\n';
 }
 
 export function diffPatch(input) {
@@ -249,6 +293,13 @@ export function diffPatch(input) {
     if (prev !== undefined && c.o - (prev.o + prev.dels) <= 2 * CONTEXT) h.push(c);
     else hunks.push([c]);
   }
+  // A line as the patch writes it, sliced from its text on demand.
+  const written = (op, text, start, end) => {
+    if (end > start && text.charCodeAt(end - 1) === 10) {
+      return op + text.slice(start, end);
+    }
+    return op + text.slice(start, end) + '\n%\n';
+  };
   const out = [`${FORMAT} old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
   for (const h of hunks) {
     const first = h[0];
